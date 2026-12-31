@@ -2513,6 +2513,43 @@ class TestDirentSerialization(PfsTestCase):
         assert_dirent_directory()
 
 
+class TestUnsafeImageNames(PfsTestCase):
+    """Tests that PFS tree validation rejects names that could escape extraction."""
+
+    def _run_tree_build(self, bad_name: str) -> list[str]:
+        root_inode = pfs_mod.ParsedInode(
+            number=0, mode=c.INODE_MODE_DIR, nlink=2, flags=0, size=0, size_compressed=0, blocks=0, db=[], ib=[]
+        )
+        file_inode = pfs_mod.ParsedInode(
+            number=1, mode=c.INODE_MODE_FILE, nlink=1, flags=0, size=1, size_compressed=1, blocks=0, db=[], ib=[]
+        )
+        entries = [
+            pfs_mod.ParsedDirent(inode_number=0, type_code=c.DIRENT_TYPE_DOT, name="."),
+            pfs_mod.ParsedDirent(inode_number=0, type_code=c.DIRENT_TYPE_DOTDOT, name=".."),
+            pfs_mod.ParsedDirent(inode_number=1, type_code=c.DIRENT_TYPE_FILE, name=bad_name),
+        ]
+        errors: list[str] = []
+        with (
+            patch.object(pfs_mod, "read_image_inode_payload", return_value=b"payload"),
+            patch.object(pfs_mod, "parse_image_dirents", return_value=(entries, [])),
+        ):
+            files, _dirs, _dirents = pfs_mod.build_tree_from_uroot(
+                MagicMock(), MagicMock(), [root_inode, file_inode], 0, errors
+            )
+        self.assertEqual(files, {})
+        return errors
+
+    def test_backslash_name_is_rejected(self) -> None:
+        """A Windows-style traversal name must not become a file in the tree."""
+        errors = self._run_tree_build("..\\..\\evil.txt")
+        self.assertTrue(any("invalid entry name" in error for error in errors))
+
+    def test_drive_qualified_name_is_rejected(self) -> None:
+        """A drive-qualified name must not become a file in the tree."""
+        errors = self._run_tree_build("C:evil.txt")
+        self.assertTrue(any("invalid entry name" in error for error in errors))
+
+
 class TestInodeSerialization(PfsTestCase):
     """Tests for inode serialization helpers and header parsing offsets."""
 
@@ -3349,6 +3386,16 @@ class TestExtractOptimization(PfsTestCase):
         self.assertEqual(result.errors, [])
         mock_verify.assert_not_called()
         self.assertEqual((dest / "blob.exfat").read_bytes(), payload)
+
+    def test_safe_extract_target_rejects_escaping_paths(self) -> None:
+        """The extraction path guard must keep targets inside the destination."""
+        tmp_path = self.make_temp_path()
+        root = tmp_path / "out"
+        root.mkdir()
+        for bad in ("../evil.txt", "sub/../../evil.txt", "..\\evil.txt", "C:evil.txt", "/evil.txt", "a//b", "."):
+            self.assertIsNone(pfs_mod._safe_extract_target(root, bad), bad)
+        target = pfs_mod._safe_extract_target(root, "sub/file.bin")
+        self.assertEqual(target, root / "sub" / "file.bin")
 
     def test_extract_reports_progress(self) -> None:
         """Extraction drives an 'extract' progress phase when a reporter is supplied."""
