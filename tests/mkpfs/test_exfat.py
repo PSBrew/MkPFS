@@ -17,6 +17,18 @@ from mkpfs.pfs import ImageFormat, detect_image_format, extract_exfat_image, ver
 _FIXTURE: Path = Path(__file__).parent / "fixtures" / "tiny.exfat.gz"
 
 
+def _traversal_exfat_bytes() -> bytes:
+    """Return the tiny fixture with ``hello.txt`` renamed to ``../pwnedx``."""
+    data = bytearray(gzip.decompress(_FIXTURE.read_bytes()))
+    original = "hello.txt".encode("utf-16-le")
+    malicious = "../pwnedx".encode("utf-16-le")
+    assert len(original) == len(malicious)
+    pos = data.rfind(original)
+    assert pos >= 0
+    data[pos : pos + len(original)] = malicious
+    return bytes(data)
+
+
 def _load_reader() -> exfat.ExfatReader:
     data: bytes = gzip.decompress(_FIXTURE.read_bytes())
     return exfat.ExfatReader(io.BytesIO(data))
@@ -152,6 +164,18 @@ class TestRawExfatHelpers(unittest.TestCase):
         self.assertEqual((out / "sub" / "inner.bin").read_bytes(), b"nested data here")
         self.assertEqual((out / "big.bin").read_bytes(), b"AB" * 5000)
 
+    def test_extract_exfat_rejects_traversal_entry_without_writing(self) -> None:
+        """A crafted exFAT name must not escape the destination directory."""
+        tmp = self._make_tmp()
+        malicious = tmp / "malicious.exfat"
+        malicious.write_bytes(_traversal_exfat_bytes())
+        out = tmp / "nested" / "out"
+        result = extract_exfat_image(image=malicious, output_path=out)
+        self.assertTrue(result.errors)
+        self.assertIn("unsafe image path", result.errors[0])
+        self.assertFalse((tmp / "nested" / "pwnedx").exists())
+        self.assertFalse(out.exists())
+
 
 class TestDeepUnpack(unittest.TestCase):
     """ffpfsc wrapping an exFAT can be peeled to its contents with no temp image."""
@@ -218,6 +242,36 @@ class TestDeepUnpack(unittest.TestCase):
         self.assertEqual((out / "hello.txt").read_bytes(), b"hello exfat")
         self.assertEqual((out / "sub" / "inner.bin").read_bytes(), b"nested data here")
         self.assertEqual((out / "big.bin").read_bytes(), b"AB" * 5000)
+
+    def test_deep_extract_rejects_traversal_entry_without_writing(self) -> None:
+        """Deep unpack must not let a crafted inner exFAT escape the destination."""
+        from mkpfs import consts
+        from mkpfs.pfs import build_pfs_stream_single_file, extract_pfs_image
+
+        tmp = self._make_tmp()
+        malicious = tmp / "inner.exfat"
+        malicious.write_bytes(_traversal_exfat_bytes())
+        ffpfsc = tmp / "wrapped.ffpfsc"
+        build_pfs_stream_single_file(
+            source_file=malicious,
+            output_path=ffpfsc,
+            block_size=65536,
+            pfs_version=consts.PFS_VERSION_PS5,
+            case_insensitive=True,
+            zlib_level=9,
+            threshold_gain=0,
+            min_file_gain=0,
+            min_compress_size=0,
+            cpu_count=1,
+            compress=True,
+            encrypted=False,
+        )
+        out = tmp / "nested" / "deep_out"
+        result = extract_pfs_image(image=ffpfsc, output_path=out, deep=True)
+        self.assertTrue(result.errors)
+        self.assertIn("unsafe image path", result.errors[0])
+        self.assertFalse((tmp / "nested" / "pwnedx").exists())
+        self.assertFalse(out.exists())
 
     def test_deep_extract_only_single_file(self) -> None:
         from mkpfs.pfs import extract_pfs_image

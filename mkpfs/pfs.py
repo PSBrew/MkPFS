@@ -5699,8 +5699,11 @@ def build_tree_from_uroot(
                 errors.append(f"directory '{rel_path or '/'}' has duplicate entry '{ent.name}'")
                 continue
             names_seen.add(ent.name)
-            if "/" in ent.name:
-                errors.append(f"directory '{rel_path or '/'}' has invalid entry name containing '/': {ent.name}")
+            if any(sep in ent.name for sep in ("/", "\\", ":")):
+                errors.append(
+                    f"directory '{rel_path or '/'}' has invalid entry name containing a "
+                    f"path separator or drive: {ent.name}"
+                )
                 continue
 
             child_path = ent.name if rel_path == "" else f"{rel_path}/{ent.name}"
@@ -6732,6 +6735,44 @@ def verify_exfat_image(
             fh.close()
 
 
+def _safe_extract_target(output_root: Path, rel_path: str) -> Path | None:
+    """Resolve an image-relative path to a destination inside ``output_root``.
+
+    Args:
+        output_root: Destination directory for extraction.
+        rel_path: Entry path stored in the image, using ``/`` separators.
+
+    Returns:
+        The destination path when it stays inside ``output_root``, otherwise
+        ``None``. Absolute paths, drive/backslash forms, traversal components,
+        and paths resolving outside the destination (including via symlinks)
+        are rejected.
+    """
+    if not rel_path or "\x00" in rel_path or "\\" in rel_path or ":" in rel_path:
+        return None
+    parts: list[str] = rel_path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+
+    root: Path = output_root.resolve()
+    target: Path = output_root.joinpath(*parts)
+    try:
+        resolved: Path = target.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return target
+
+
+def _unsafe_image_paths_error(rel_paths: list[str]) -> str:
+    """Format an extraction error for image paths rejected as unsafe."""
+    shown: str = ", ".join(repr(path) for path in rel_paths[:20])
+    if len(rel_paths) > 20:
+        shown += ", ..."
+    return f"unsafe image path escapes output directory: {shown}"
+
+
 def _normalize_extract_selectors(selectors: list[str] | None) -> list[str] | None:
     """Normalize selector paths to POSIX-relative form, or None when unfiltered.
 
@@ -6804,10 +6845,31 @@ def extract_exfat_image(
     dirs = [d for d in dirs if _selected(d.rel_path)]
     files = [f for f in files if _selected(f.rel_path)]
 
+    unsafe_paths: list[str] = []
+    dir_targets: list[Path] = []
+    for directory in dirs:
+        target = _safe_extract_target(output_path, directory.rel_path)
+        if target is None:
+            unsafe_paths.append(directory.rel_path)
+        else:
+            dir_targets.append(target)
+    file_targets: list[tuple[ExfatEntry, Path]] = []
+    for file_entry in files:
+        target = _safe_extract_target(output_path, file_entry.rel_path)
+        if target is None:
+            unsafe_paths.append(file_entry.rel_path)
+        else:
+            file_targets.append((file_entry, target))
+    if unsafe_paths:
+        result.errors.append(_unsafe_image_paths_error(unsafe_paths))
+        if fh is not None:
+            fh.close()
+        return result
+
     output_path.mkdir(parents=True, exist_ok=True)
 
-    for directory in dirs:
-        (output_path / directory.rel_path).mkdir(parents=True, exist_ok=True)
+    for target in dir_targets:
+        target.mkdir(parents=True, exist_ok=True)
         result.directories_created += 1
 
     if selectors_norm is not None:
@@ -6822,8 +6884,7 @@ def extract_exfat_image(
     if progress is not None:
         progress.status(f"\nExtracting {len(files)} files from exFAT image to {output_path}...")
 
-    for file_entry in files:
-        target: Path = output_path / file_entry.rel_path
+    for file_entry, target in file_targets:
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with target.open("wb") as out_fh:
@@ -6889,7 +6950,6 @@ def _extract_inner_exfat(
         if output_path.exists() and not output_path.is_dir():
             result.errors.append(f"output path exists and is not a directory: {output_path}")
             return result
-        output_path.mkdir(parents=True, exist_ok=True)
 
         dirs, files = _flatten_exfat_entries(reader.root_entries())
 
@@ -6912,8 +6972,29 @@ def _extract_inner_exfat(
         dirs = [d for d in dirs if _selected(d.rel_path)]
         files = [f for f in files if _selected(f.rel_path)]
 
+        unsafe_paths: list[str] = []
+        dir_targets: list[Path] = []
         for directory in dirs:
-            (output_path / directory.rel_path).mkdir(parents=True, exist_ok=True)
+            target = _safe_extract_target(output_path, directory.rel_path)
+            if target is None:
+                unsafe_paths.append(directory.rel_path)
+            else:
+                dir_targets.append(target)
+        file_targets: list[tuple[ExfatEntry, Path]] = []
+        for file_entry in files:
+            target = _safe_extract_target(output_path, file_entry.rel_path)
+            if target is None:
+                unsafe_paths.append(file_entry.rel_path)
+            else:
+                file_targets.append((file_entry, target))
+        if unsafe_paths:
+            result.errors.append(_unsafe_image_paths_error(unsafe_paths))
+            return result
+
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        for target in dir_targets:
+            target.mkdir(parents=True, exist_ok=True)
             result.directories_created += 1
 
         if selectors_norm is not None:
@@ -6927,8 +7008,7 @@ def _extract_inner_exfat(
         update_interval: int = 8 * 1024 * 1024
         if progress is not None:
             progress.status(f"\nExtracting {len(files)} files from inner exFAT to {output_path}...")
-        for file_entry in files:
-            target: Path = output_path / file_entry.rel_path
+        for file_entry, target in file_targets:
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with target.open("wb") as out_fh:
@@ -7017,18 +7097,29 @@ def extract_pfs_image(
         result.errors.append(f"output path exists and is not a directory: {output_path}")
         return result
 
-    directory_targets: list[Path] = [
-        output_path / Path(rel_dir)
-        for rel_dir in sorted(
-            inspection.dir_inodes.keys(),
-            key=lambda value: (value.count("/"), value.lower(), value),
-        )
-        if rel_dir != ""
-    ]
-    file_targets: list[tuple[str, Path, int]] = [
-        (rel_path, output_path / Path(rel_path), inode_num)
-        for rel_path, inode_num in sorted(inspection.file_inodes.items())
-    ]
+    sorted_dirs: list[str] = sorted(
+        (rel_dir for rel_dir in inspection.dir_inodes if rel_dir != ""),
+        key=lambda value: (value.count("/"), value.lower(), value),
+    )
+    directory_targets: list[Path] = []
+    for rel_dir in sorted_dirs:
+        safe_target = _safe_extract_target(output_path, rel_dir)
+        if safe_target is None:
+            result.errors.append(_unsafe_image_paths_error([rel_dir]))
+            return result
+        directory_targets.append(safe_target)
+
+    file_targets: list[tuple[str, Path, int]] = []
+    unsafe_paths: list[str] = []
+    for rel_path, inode_num in sorted(inspection.file_inodes.items()):
+        safe_target = _safe_extract_target(output_path, rel_path)
+        if safe_target is None:
+            unsafe_paths.append(rel_path)
+        else:
+            file_targets.append((rel_path, safe_target, inode_num))
+    if unsafe_paths:
+        result.errors.append(_unsafe_image_paths_error(unsafe_paths))
+        return result
 
     for directory_target in directory_targets:
         if directory_target.exists() and not directory_target.is_dir():
